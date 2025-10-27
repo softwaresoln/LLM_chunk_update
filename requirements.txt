@@ -1,0 +1,16 @@
+flask
+langchain
+langchain-community
+langchain-core
+langchain-huggingface
+chromadb
+gunicorn
+requests
+python-dotenv
+tqdm
+nltk
+sentence-transformers
+openai
+numpy
+scikit-learn
+pandas
