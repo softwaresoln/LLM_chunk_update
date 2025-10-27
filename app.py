@@ -6,30 +6,39 @@ import logging
 import re
 import requests
 from dotenv import load_dotenv
-import spacy
 
-# ----------------------------
-# Modern LangChain Imports
-# ----------------------------
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
-from langchain_core.prompts import PromptTemplate
+# -----------------------------------
+# Disable GPU / Torch usage entirely
+# -----------------------------------
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["CUDA_VISIBLE_DEVICES"] = ""  # disable CUDA completely
 
-# ----------------------------
+# -----------------------------------
+# Imports (No Torch)
+# -----------------------------------
+try:
+    from langchain_huggingface import HuggingFaceEmbeddings  # lightweight, no torch required
+    from langchain_community.vectorstores import Chroma
+    from langchain_core.prompts import PromptTemplate
+    LANGCHAIN_AVAILABLE = True
+except ImportError as e:
+    print(f"LangChain imports failed: {e}")
+    LANGCHAIN_AVAILABLE = False
+
+# -----------------------------------
 # Load environment variables
-# ----------------------------
+# -----------------------------------
 load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "mistralai/mistral-7b-instruct:free")
-OPENROUTER_PROVIDER = os.getenv("OPENROUTER_PROVIDER", "").strip()
 SAMPLE_FILE = os.getenv("SAMPLE_FILE", "sample2.txt")
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "30"))
 
-# ----------------------------
-# Flask + Logging
-# ----------------------------
+# -----------------------------------
+# Flask app setup
+# -----------------------------------
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("fintax")
@@ -37,45 +46,9 @@ logger = logging.getLogger("fintax")
 vectorstore = None
 retriever = None
 
-# ----------------------------
-# SpaCy setup for semantic chunking
-# ----------------------------
-try:
-    nlp = spacy.load("en_core_web_sm")
-except OSError:
-    import spacy.cli
-    spacy.cli.download("en_core_web_sm")
-    nlp = spacy.load("en_core_web_sm")
-
-
-def semantic_chunking(text, max_chunk_size=500):
-    """
-    Splits text into chunks at sentence boundaries using SpaCy.
-    Each chunk will be <= max_chunk_size characters.
-    """
-    doc = nlp(text)
-    chunks = []
-    current_chunk = ""
-
-    for sent in doc.sents:
-        sentence = sent.text.strip()
-        if not sentence:
-            continue
-        if len(current_chunk) + len(sentence) + 1 <= max_chunk_size:
-            current_chunk += " " + sentence if current_chunk else sentence
-        else:
-            chunks.append(current_chunk.strip())
-            current_chunk = sentence
-
-    if current_chunk:
-        chunks.append(current_chunk.strip())
-
-    return chunks
-
-
-# ----------------------------
+# -----------------------------------
 # Cleanup on exit
-# ----------------------------
+# -----------------------------------
 def cleanup_chroma_db():
     global vectorstore, retriever
     try:
@@ -85,103 +58,173 @@ def cleanup_chroma_db():
             shutil.rmtree(CHROMA_DB_PATH, ignore_errors=True)
             logger.info("Removed Chroma DB directory on exit.")
     except Exception as e:
-        logger.exception("Error during cleanup_chroma_db: %s", e)
-
+        logger.exception("Error during cleanup: %s", e)
 
 atexit.register(cleanup_chroma_db)
 
-# ----------------------------
-# Initialize Chroma DB
-# ----------------------------
+# -----------------------------------
+# Lightweight semantic chunking
+# -----------------------------------
+"""
+def semantic_chunking(text, max_chunk_size=500):
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    chunks, current = [], ""
+    for sent in sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(current) + len(sent) + 1 <= max_chunk_size:
+            current += " " + sent if current else sent
+        else:
+            chunks.append(current.strip())
+            current = sent
+    if current:
+        chunks.append(current.strip())
+    return chunks
+
+
+# -----------------------------------
+# Optional spaCy sentence-based chunking (safe)
+# -----------------------------------
+try:
+    import spacy
+except Exception:
+    spacy = None
+
+# Try to load the small English model lazily; if it's not available we'll fall back.
+_nlp = None
+SPACY_AVAILABLE = False
+if spacy is not None:
+    try:
+        # Attempt to load the common small model. This will fail if the model hasn't been
+        # installed (use: `python -m spacy download en_core_web_sm`). We avoid forcing
+        # a download here to keep import-time side-effects minimal.
+        _nlp = spacy.load("en_core_web_sm")
+        SPACY_AVAILABLE = True
+    except Exception as e:
+        _nlp = None
+        SPACY_AVAILABLE = False
+        logger.warning("spaCy model 'en_core_web_sm' not available: %s", e)
+
+
+def sentence_chunk(text: str):
+    Return a list of sentence strings for `text`.
+
+    Uses spaCy's sentence boundary detection when available. Otherwise falls back to
+    a simple regex-based split that approximates sentence boundaries.
+    
+    if not text:
+        return []
+
+    if SPACY_AVAILABLE and _nlp is not None:
+        doc = _nlp(text)
+        return [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+
+    # Fallback: split on punctuation followed by whitespace
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    return [s.strip() for s in sentences if s.strip()]
+
+
+def get_sentence_chunks_from_sample(sample_file: str = SAMPLE_FILE):
+    Load the configured sample file and return sentence chunks.
+
+    Raises FileNotFoundError if the sample file does not exist.
+    
+    if not os.path.exists(sample_file):
+        raise FileNotFoundError(f"Sample file not found: {sample_file}")
+    with open(sample_file, "r", encoding="utf-8") as f:
+        text = f.read()
+    return sentence_chunk(text)
+
+
+def print_sentence_chunks_of_sample(sample_file: str = SAMPLE_FILE):
+    Utility to log sentence chunks for the sample file (call manually).
+
+    This will not run automatically on import to avoid heavy model loads or noisy output.
+    
+    try:
+        chunks = get_sentence_chunks_from_sample(sample_file)
+        for i, c in enumerate(chunks, start=1):
+            logger.info("Sentence %d: %s", i, c)
+    except Exception as e:
+        logger.exception("Failed to get/print sentence chunks: %s", e)
+"""
+
+
+# -----------------------------------
+# Initialize Chroma DB (No Torch Embeddings)
+# -----------------------------------
 def initialize_chroma_db(persist_directory=CHROMA_DB_PATH, sample_file=SAMPLE_FILE, chunk_size=500):
     global vectorstore, retriever
 
-    # Clean existing DB
-    if os.path.exists(persist_directory):
-        shutil.rmtree(persist_directory, ignore_errors=True)
-        logger.info("Removed existing persist directory for clean start.")
-
-    # Load text
-    if not os.path.exists(sample_file):
-        logger.warning("%s not found — vectorstore will be empty.", sample_file)
-        text = ""
-    else:
-        with open(sample_file, "r", encoding="utf-8") as f:
-            text = f.read()
-
-    if not text.strip():
-        logger.error("No content found in %s", sample_file)
+    if not LANGCHAIN_AVAILABLE:
+        logger.error("LangChain not available — skipping DB init.")
         return None
 
-    # Split into sections using regex
-    sections = re.split(r"(Section\s+\d+[\.:])", text)
-    chunks, metadatas = [], []
+    # Reset previous DB
+    if os.path.exists(persist_directory):
+        shutil.rmtree(persist_directory, ignore_errors=True)
 
-    if len(sections) > 1:
-        for i in range(1, len(sections), 2):
-            section_title = sections[i].strip()
-            section_text = sections[i + 1] if i + 1 < len(sections) else ""
-            full_text = f"{section_title} {section_text}".strip()
+    if not os.path.exists(sample_file):
+        logger.warning(f"{sample_file} not found — skipping embedding.")
+        return None
 
-            # Semantic chunking using SpaCy
-            chunked_texts = semantic_chunking(full_text, max_chunk_size=chunk_size)
-            for idx, chunk in enumerate(chunked_texts):
-                chunks.append(chunk)
-                metadatas.append({
-                    "source": os.path.basename(sample_file),
-                    "section": section_title,
-                    "chunk_index": idx
-                })
-    else:
-        # fallback
-        chunked_texts = semantic_chunking(text, max_chunk_size=chunk_size)
-        for idx, chunk in enumerate(chunked_texts):
-            chunks.append(chunk)
-            metadatas.append({
-                "source": os.path.basename(sample_file),
-                "section": "Unknown",
-                "chunk_index": idx
-            })
+    with open(sample_file, "r", encoding="utf-8") as f:
+        text = f.read()
 
-    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-    vectorstore = Chroma.from_texts(
-        texts=chunks,
-        embedding=embeddings,
-        persist_directory=persist_directory,
-        metadatas=metadatas
-    )
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
-    logger.info(f"✅ Indexed {len(chunks)} chunks with section metadata.")
-    return vectorstore
+    if not text.strip():
+        logger.warning("Sample file is empty.")
+        return None
 
+    chunks = semantic_chunking(text, max_chunk_size=chunk_size)
+    metadatas = [{"source": os.path.basename(sample_file), "chunk_index": i} for i in range(len(chunks))]
 
-# ----------------------------
-# Initialize DB
-# ----------------------------
-try:
-    vectorstore = initialize_chroma_db()
-    logger.info("Chroma DB initialized successfully.")
-except Exception as e:
-    logger.exception("Error initializing Chroma DB: %s", e)
     try:
-        CHROMA_DB_PATH = "./chroma_db_backup"
-        vectorstore = initialize_chroma_db(persist_directory=CHROMA_DB_PATH)
-        logger.info("Chroma DB initialized using backup directory.")
-    except Exception as e2:
-        logger.exception("Failed to initialize Chroma DB (backup): %s", e2)
-        raise
+        # ----------------------------
+        # No Torch — Use CPU-safe embeddings
+        # ----------------------------
+        embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/paraphrase-MiniLM-L3-v2")
 
-if vectorstore and retriever is None:
+        vectorstore = Chroma.from_texts(
+            texts=chunks,
+            embedding=embeddings,
+            persist_directory=persist_directory,
+            metadatas=metadatas
+        )
+        retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
+        logger.info(f"✅ Indexed {len(chunks)} text chunks (No Torch).")
+        return vectorstore
+
+    except Exception as e:
+        logger.error(f"Embedding creation failed: {e}")
+        return None
+
+# -----------------------------------
+# Initialize DB
+# -----------------------------------
+if LANGCHAIN_AVAILABLE:
+    try:
+        vectorstore = initialize_chroma_db()
+        if vectorstore:
+            logger.info("Chroma DB initialized successfully.")
+        else:
+            logger.warning("Chroma DB initialization failed.")
+    except Exception as e:
+        logger.exception("Error initializing Chroma DB: %s", e)
+else:
+    logger.warning("LangChain not available — running in limited mode.")
+
+if vectorstore and retriever is None and LANGCHAIN_AVAILABLE:
     retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
 
-# ----------------------------
+# -----------------------------------
 # Prompt Template
-# ----------------------------
-PROMPT = PromptTemplate(
-    input_variables=["context", "question"],
-    template="""
-You are a helpful assistant named TaxAJ. Use the following GST context to answer the question.
-If the context does not contain the answer, answer based on your general tax knowledge.
+# -----------------------------------
+def create_prompt(context, question):
+    return f"""
+You are a GST and tax assistant.
+Use the provided context to answer the question accurately.
+If no answer is found, reply from general tax knowledge.
 
 Context:
 {context}
@@ -191,143 +234,124 @@ Question:
 
 Answer:
 """
-)
 
-# ----------------------------
-# OpenRouter API Helper
-# ----------------------------
-def call_openrouter_chat(prompt_text, model=OPENROUTER_MODEL, provider_name=OPENROUTER_PROVIDER):
+# -----------------------------------
+# OpenRouter Chat API (LLM)
+# -----------------------------------
+def call_openrouter_chat(prompt_text):
     if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY environment variable is not set.")
+        raise ValueError("OPENROUTER_API_KEY not found in environment.")
 
-    url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
+        "Content-Type": "application/json"
     }
-
-    payload = {
-        "model": model,
+    data = {
+        "model": OPENROUTER_MODEL,
         "messages": [{"role": "user", "content": prompt_text}]
     }
-
-    if provider_name:
-        payload["provider"] = {"name": provider_name}
-
-    resp = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=data, timeout=REQUEST_TIMEOUT)
     if not resp.ok:
-        raise RuntimeError(f"OpenRouter returned {resp.status_code}: {resp.text}")
-    return resp.json()
+        raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text}")
+    return resp.json()["choices"][0]["message"]["content"]
 
-
-# ----------------------------
+# -----------------------------------
 # Routes
-# ----------------------------
+# -----------------------------------
 @app.route("/")
 def home():
     try:
         return render_template("index.html")
-    except Exception:
-        return "Tax service - use /chat or /query endpoints."
-
+    except:
+        return "<h1>Tax Assistant</h1><p>Backend Running (No Torch).</p>"
 
 @app.route("/query", methods=["POST"])
 def query():
     global retriever, vectorstore
-    try:
-        if retriever is None:
-            return jsonify({"error": "Retriever not initialized"}), 500
+    data = request.get_json(force=True)
+    question = data.get("question", "").strip()
+    if not question:
+        return jsonify({"error": "question is required"}), 400
 
-        data = request.get_json(force=True)
-        question = data.get("question", "").strip()
+    if not retriever:
+        return jsonify({"error": "Vectorstore not initialized"}), 500
 
-        if not question:
-            return jsonify({"error": "question is required"}), 400
-
-        results = []
-        if hasattr(vectorstore, "similarity_search_with_score"):
-            docs_scores = vectorstore.similarity_search_with_score(question, k=3)
-            for doc, score in docs_scores:
-                meta = getattr(doc, "metadata", {})
-                results.append({
-                    "content": doc.page_content.strip(),
-                    "source": meta.get("source", "unknown"),
-                    "section": meta.get("section", "unknown"),
-                    "chunk_index": meta.get("chunk_index", 0),
-                    "score": round(float(score), 4) if score else None
-                })
-        else:
-            docs = retriever.invoke(question)
-            for doc in docs:
-                meta = getattr(doc, "metadata", {})
-                results.append({
-                    "content": doc.page_content.strip(),
-                    "source": meta.get("source", "unknown"),
-                    "section": meta.get("section", "unknown"),
-                    "chunk_index": meta.get("chunk_index", 0),
-                    "score": None
-                })
-
-        # remove duplicates
-        unique = []
-        seen = set()
-        for r in results:
-            key = (r["section"], r["chunk_index"])
-            if key not in seen:
-                seen.add(key)
-                unique.append(r)
-
-        return jsonify({"question": question, "top_chunks": unique}), 200
-
-    except Exception as e:
-        logger.exception("Error in /query: %s", e)
-        return jsonify({"error": str(e)}), 500
-
+    docs = retriever.get_relevant_documents(question)
+    results = []
+    for doc in docs:
+        meta = getattr(doc, "metadata", {})
+        results.append({
+            "content": doc.page_content,
+            "source": meta.get("source"),
+            "chunk_index": meta.get("chunk_index")
+        })
+    return jsonify({"question": question, "chunks": results}), 200
 
 @app.route("/chat", methods=["POST"])
 def chat():
     global retriever
-    try:
-        if retriever is None:
-            return jsonify({"error": "Retriever not initialized"}), 500
+    data = request.get_json(force=True)
+    question = data.get("question", "").strip()
+    if not question:
+        return jsonify({"error": "question is required"}), 400
 
-        data = request.get_json(force=True)
-        question = data.get("question", "").strip()
-
-        if not question:
-            return jsonify({"error": "question is required"}), 400
-
-        docs = retriever.invoke(question)
+    context = ""
+    if retriever:
+        docs = retriever.get_relevant_documents(question)
         context = "\n".join([doc.page_content for doc in docs])
-        prompt_text = PROMPT.format(context=context, question=question)
 
-        data = call_openrouter_chat(prompt_text)
-        reply = data["choices"][0]["message"]["content"]
+    prompt_text = create_prompt(context, question)
+    reply = call_openrouter_chat(prompt_text)
 
-        return jsonify({
-            "question": question,
-            "reply": reply,
-            "sources": [getattr(doc, "metadata", {}) for doc in docs]
-        })
-
-    except Exception as e:
-        logger.exception("Error in /chat: %s", e)
-        return jsonify({"error": str(e)}), 500
-
+    return jsonify({
+        "question": question,
+        "reply": reply,
+        "vectorstore_available": retriever is not None
+    })
 
 @app.route("/health")
 def health():
-    if vectorstore is None:
-        return jsonify({"status": "error", "message": "Chroma DB not initialized"}), 500
-    return jsonify({"status": "healthy", "message": "Service is running"})
+    return jsonify({
+        "status": "healthy" if vectorstore else "degraded",
+        "langchain_available": LANGCHAIN_AVAILABLE,
+        "vectorstore_initialized": vectorstore is not None
+    })
 
-
-# ----------------------------
+# -----------------------------------
 # Run Flask
-# ----------------------------
+# -----------------------------------
 if __name__ == "__main__":
     try:
         port = int(os.getenv("PORT", "5000"))
-        app.run(debug=True, port=port)
+        logger.info(f"Starting Flask app (No Torch) on port {port}...")
+        app.run(debug=False, host="0.0.0.0", port=port)
     finally:
         cleanup_chroma_db()
+
+
+# change the functions
+
+"""
+def sentence_chunk(text):
+    if not text or not text.strip():
+        return []
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    return [s.strip() for s in sentences if s.strip()]
+
+def paragraph_chunk(text):
+    if not text or not text.strip():
+        return []
+    paragraphs = re.split(r'\n\s*\n+', text)
+    return [p.strip() for p in paragraphs if p.strip()]
+
+def hybrid_chunk(text):
+    paragraphs = paragraph_chunk(text)
+    hybrid = []
+    for p in paragraphs:
+        hybrid.extend(sentence_chunk(p))
+    # if no paragraphs, fallback to sentence chunk of whole text
+    if not hybrid:
+        hybrid = sentence_chunk(text)
+    return hybrid
+
+"""
